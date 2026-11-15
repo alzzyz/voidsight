@@ -1,4 +1,4 @@
-"""Capture buffer, replay backend, scan store and HTTP endpoints."""
+"""Replay backend, scan store and HTTP endpoints."""
 
 from __future__ import annotations
 
@@ -7,14 +7,13 @@ import json
 
 import cv2
 import httpx
-import numpy as np
 import pytest
 from fastapi.testclient import TestClient
 
 from tests.test_catalog import FILTERED_ITEMS, MARKET_ITEMS, PRICES
 from voidsight.app.server import Session, create_app
 from voidsight.app.state import ScanStore, payload_for
-from voidsight.capture.base import CaptureError, RingBuffer
+from voidsight.capture.base import CaptureError
 from voidsight.capture.replay import ReplayBackend
 from voidsight.config import Config
 from voidsight.data import catalog as C
@@ -84,84 +83,6 @@ def market_stub(platinum: int = 12) -> MarketClient:
         )
 
     return MarketClient(client=httpx.Client(transport=httpx.MockTransport(handler)))
-
-
-class TestRingBuffer:
-    def test_returns_newest_first(self):
-        buffer = RingBuffer()
-        first, second = np.zeros((2, 2, 3), np.uint8), np.ones((2, 2, 3), np.uint8)
-        buffer.add(first)
-        buffer.add(second)
-        recent = list(buffer.recent())
-        assert len(recent) == 2
-        assert recent[0].frame is second
-
-    def test_drops_the_oldest_beyond_capacity(self):
-        buffer = RingBuffer(max_frames=2)
-        for _ in range(5):
-            buffer.add(np.zeros((1, 1, 3), np.uint8))
-        assert len(buffer) == 2
-
-    def test_ignores_frames_older_than_the_window(self):
-        buffer = RingBuffer()
-        buffer.add(np.zeros((1, 1, 3), np.uint8))
-        assert list(buffer.recent(seconds=0.0)) == []
-
-    def test_newest_is_none_when_empty(self):
-        assert RingBuffer().newest() is None
-
-
-class TestRingBufferConcurrency:
-    """One thread fills it while another searches it. That is its whole job.
-
-    Iterating the deque directly raised "deque mutated during iteration" the
-    first time a real capture loop ran alongside a real trigger, and because the
-    exception landed in the log-watcher thread it took the trigger down with it
-    for the rest of the session.
-    """
-
-    def test_searching_while_frames_land(self):
-        import threading
-
-        import numpy as np
-
-        from voidsight.capture.base import RingBuffer
-
-        buffer = RingBuffer(seconds=60.0)
-        for _ in range(20):
-            buffer.add(np.zeros((2, 2, 3), dtype=np.uint8))
-
-        stop = threading.Event()
-        errors: list[Exception] = []
-
-        def fill():
-            while not stop.is_set():
-                buffer.add(np.zeros((2, 2, 3), dtype=np.uint8))
-
-        writer = threading.Thread(target=fill, daemon=True)
-        writer.start()
-        try:
-            for _ in range(200):
-                try:
-                    list(buffer.recent())
-                except Exception as exc:  # the bug, if it is back
-                    errors.append(exc)
-                    break
-        finally:
-            stop.set()
-            writer.join(timeout=2.0)
-        assert not errors
-
-    def test_snapshot_does_not_change_underneath_a_reader(self):
-        import numpy as np
-
-        from voidsight.capture.base import RingBuffer
-
-        buffer = RingBuffer(seconds=60.0)
-        buffer.add(np.zeros((2, 2, 3), dtype=np.uint8))
-        shots = buffer.snapshot()
-        buffer.add(np.zeros((2, 2, 3), dtype=np.uint8))
-        assert len(shots) == 1
 
 
 class TestReplayBackend:

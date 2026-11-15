@@ -13,7 +13,7 @@ from pathlib import Path
 
 import cv2
 
-from voidsight.capture.base import CaptureError, Frame
+from voidsight.capture.base import CaptureError, Frame, Region
 
 log = logging.getLogger(__name__)
 
@@ -38,7 +38,12 @@ class ReplayBackend:
         self.last_path: Path | None = None
         log.info("replay backend serving %d image(s) from %s", len(self.paths), self.directory)
 
-    def grab(self) -> Frame | None:
+    def size(self) -> tuple[int, int] | None:
+        # Saved screenshots need not share a size, so there is no one answer.
+        return None
+
+    def grab(self, region: Region | None = None) -> Frame | None:
+        # A file is read whole either way; there is nothing to save by cropping.
         try:
             path = next(self._order)
         except StopIteration:

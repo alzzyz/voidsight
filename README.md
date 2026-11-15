@@ -15,11 +15,10 @@ Inspired by [AlecaFrame](https://alecaframe.com/) (Windows/Overwolf only) and
 
 1. Watches Warframe's own `EE.log` for the lines the game writes when a reward screen opens, and
    for the relic you just cracked.
-2. Pulls a frame from a rolling capture buffer. The trigger can land on either side of the screen
-   appearing: Wine buffers the game's log writes, so the line often arrives *after* the panel is up
-   — the failure mode existing Linux tools document — but the game also writes it when it *receives*
-   the rewards, before the panel has animated in. So the buffer is searched backwards first, and if
-   nothing in it showed rewards, frames are read as they arrive for a few seconds more.
+2. Captures only then. Nothing reads the game window during a mission — doing so costs the game
+   frame time. The log line arrives when the game *receives* the rewards, before the panel has
+   animated in, so a reward line starts a short burst: two grabs a second of just the reward band,
+   each read as it lands, until one shows the rewards or the screen has had time to come and go.
 3. Masks the frame by the UI theme's accent colours to isolate reward text, and looks for a band
    that divides into evenly spaced columns. The reward screen has several such bands — ducat
    counts, "2 Owned", squadmate names — so which one is the names is decided by reading them, not

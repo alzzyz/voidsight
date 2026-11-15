@@ -14,7 +14,7 @@ from typing import Any
 
 import pytest
 
-from voidsight.capture.base import CaptureError
+from voidsight.capture.base import CaptureError, Region
 
 
 class FakeWindow:
@@ -25,6 +25,7 @@ class FakeWindow:
         self.height = height
         self.alive = True
         self.children: list[FakeWindow] = []
+        self.image_requests: list[tuple[int, int, int, int]] = []
 
     def get_wm_name(self) -> str | None:
         return self.name
@@ -40,6 +41,7 @@ class FakeWindow:
     def get_image(self, x, y, width, height, fmt, mask) -> Any:
         if not self.alive:
             raise RuntimeError("BadWindow")
+        self.image_requests.append((x, y, width, height))
         # BGRX, which is what a real X server hands back.
         return types.SimpleNamespace(data=bytes([10, 20, 30, 0]) * (width * height))
 
@@ -241,3 +243,69 @@ class TestProbe:
         result = probe.probe_x11()
         assert result.available
         assert "3440x1440" in result.detail
+
+
+class TestRegionGrabs:
+    """Reading the window costs the game frame time in proportion to the area
+    read, so the live path asks for the reward band and nothing else."""
+
+    def test_only_the_region_is_requested_from_the_server(self, fake_x11):
+        root, _ = fake_x11
+        game = add_game(root)
+        capture = backend()
+
+        capture.grab(Region(1075, 298, 1290, 560))
+        assert game.image_requests == [(1075, 298, 1290, 560)]
+
+    def test_the_frame_is_still_the_size_of_the_window(self, fake_x11):
+        root, _ = fake_x11
+        add_game(root)
+        frame = backend().grab(Region(1075, 298, 1290, 560))
+
+        # Vision places the panel by the frame's size, so the band comes back
+        # where it was on screen and everything around it is black.
+        assert frame.shape == (1440, 3440, 3)
+        assert frame[298, 1075].tolist() == [30, 20, 10]
+        assert frame[857, 2364].tolist() == [30, 20, 10]
+        assert frame[297, 1075].tolist() == [0, 0, 0]
+        assert frame[858, 2364].tolist() == [0, 0, 0]
+        assert frame[0, 0].tolist() == [0, 0, 0]
+
+    def test_a_region_hanging_off_the_window_is_clamped(self, fake_x11):
+        root, _ = fake_x11
+        game = add_game(root)
+        frame = backend().grab(Region(3000, 1000, 1000, 1000))
+
+        # Asking X for pixels outside the window is a BadMatch, not a clip.
+        assert game.image_requests == [(3000, 1000, 440, 440)]
+        assert frame.shape == (1440, 3440, 3)
+
+    def test_a_region_that_misses_the_window_falls_back_to_all_of_it(self, fake_x11):
+        root, _ = fake_x11
+        game = add_game(root)
+        backend().grab(Region(5000, 5000, 100, 100))
+        assert game.image_requests == [(0, 0, 3440, 1440)]
+
+    def test_no_region_is_the_whole_window(self, fake_x11):
+        root, _ = fake_x11
+        game = add_game(root)
+        frame = backend().grab()
+        assert game.image_requests == [(0, 0, 3440, 1440)]
+        assert frame[0, 0].tolist() == [30, 20, 10]
+
+    def test_size_is_reported_without_reading_pixels(self, fake_x11):
+        root, _ = fake_x11
+        game = add_game(root)
+        assert backend().size() == (3440, 1440)
+        assert game.image_requests == []
+
+    def test_size_is_unknown_without_a_window(self, fake_x11):
+        assert backend().size() is None
+
+    def test_size_forgets_a_dead_window(self, fake_x11):
+        root, _ = fake_x11
+        game = add_game(root)
+        capture = backend()
+        game.alive = False
+        assert capture.size() is None
+        assert capture.window_info is None

@@ -16,11 +16,12 @@ from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
 from voidsight.app.state import ScanStore, payload_for
-from voidsight.capture.base import CaptureBackend, RingBuffer
+from voidsight.capture.base import CaptureBackend, Frame, Region
 from voidsight.config import Config, config_path
 from voidsight.data.catalog import Catalog
 from voidsight.pricing.market import MarketClient
 from voidsight.vision import theme as theme_module
+from voidsight.vision.locate import panel_box
 from voidsight.vision.pipeline import Scanner
 
 
@@ -48,7 +49,6 @@ class Session:
     config: Config
     store: ScanStore
     backend: CaptureBackend | None = None
-    buffer: RingBuffer | None = None
 
     @property
     def catalog(self) -> Catalog:
@@ -71,9 +71,26 @@ class Session:
         frame = self.backend.grab()
         if frame is None:
             raise RuntimeError(f"{self.backend.name} backend returned no frame")
-        if self.buffer is not None:
-            self.buffer.add(frame)
         return self.scan_frame(frame, source=source or self.describe_source())
+
+    def grab_panel(self) -> Frame | None:
+        """Grab only the part of the window the reward names can be in.
+
+        This is the capture the live path repeats while a reward screen is up,
+        so it asks for as little as will do: the same box the vision pipeline
+        is about to crop to, worked out from the window's size and the user's
+        interface scale. The frame comes back full-size with the rest black, so
+        nothing downstream can tell — and a backend that cannot say how big its
+        frames are simply hands over a whole one.
+        """
+        if self.backend is None:
+            return None
+        size = self.backend.size()
+        if size is None:
+            return self.backend.grab()
+        width, height = size
+        box = panel_box((height, width), self.config.ui_scale, self.config.panel_region)
+        return self.backend.grab(Region(box.x, box.y, box.width, box.height))
 
     def describe_source(self) -> str:
         """Where the last frame came from, named precisely.
@@ -94,8 +111,9 @@ class Session:
         return self.backend is not None and self.backend.name in LIVE_BACKENDS
 
     def read(self, frame, *, relic=None):
-        """Vision only. Kept separate from pricing so that searching back
-        through buffered frames does not fire a market request per frame."""
+        """Vision only. Kept separate from pricing so that reading frame after
+        frame while a reward screen comes up does not fire a market request
+        for each one."""
         return self.scanner.scan(frame, relic=relic)
 
     def price_and_publish(self, result, *, source: str | None = None) -> dict[str, Any]:

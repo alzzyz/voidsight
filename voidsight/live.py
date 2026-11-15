@@ -1,11 +1,16 @@
-"""Running against the live game: watch the log, keep frames, scan on cue.
+"""Running against the live game: watch the log, and capture only on cue.
 
-The interesting part is what happens when the trigger fires. Wine buffers
-Warframe's writes to EE.log, so the reward line often arrives after the screen
-has already appeared and sometimes after it is gone — the failure existing Linux
-tools document. Frames are therefore captured continuously into a short ring
-buffer, and a trigger searches *backwards* through it for a frame that reads,
-instead of grabbing whatever is on screen at the instant the line lands.
+Nothing is captured until EE.log says a reward screen is coming. Reading the
+game window costs the game frame time, and doing it several times a second for
+a whole session — to keep a few seconds of frames in case the log line came
+late — was visible in Warframe's own performance graph as a regular spike.
+
+So the trigger starts a *burst*: a couple of grabs a second, of the reward band
+only, each one read as it lands, until one reads well or the screen has had
+long enough to come and go. The log line arrives before the panel has animated
+in and the panel then stays up for about fifteen seconds, so looking forwards
+from the line is where the frames worth reading are. The grabs that do happen
+happen while the player is standing at the reward screen.
 """
 
 from __future__ import annotations
@@ -18,28 +23,35 @@ from pathlib import Path
 from typing import Any
 
 from voidsight.app.server import Session
-from voidsight.capture.base import RingBuffer, Shot
+from voidsight.capture.base import Frame, Shot
 from voidsight.trigger.eelog import LogWatcher, RewardEvent
 
 log = logging.getLogger(__name__)
 
-#: Frames per second to keep in the buffer. The reward screen lasts ~10s, so
-#: this only has to be fast enough to catch it, not smooth.
-CAPTURE_FPS = 6.0
-#: How far back a late trigger may look.
-LOOKBACK_SECONDS = 4.0
-#: Stop searching once a frame reads this well.
+#: Grabs per second while a burst is running. Reading one frame takes most of a
+#: second with a single OCR process, so anything faster would only queue frames
+#: nobody reads — and every grab is one the game pays for.
+BURST_FPS = 2.0
+#: How long a burst keeps looking after the trigger line.
+#:
+#: EE.log shows the panel staying up about fifteen seconds ("Got rewards" ->
+#: "Selection countdown done"), and the line landing before it has animated in.
+BURST_SECONDS = 15.0
+#: The longest a burst may run however many more trigger lines extend it.
+BURST_LIMIT_SECONDS = 40.0
+#: Once a frame shows rewards but reads poorly, how long to hope for a better one.
+#:
+#: A burst starts before the panel is fully drawn, so its first reading can be
+#: of a screen still fading in. Unmeasured: long enough for an animation, short
+#: enough that a partial result does not sit unshown.
+IMPROVE_SECONDS = 2.0
+#: Stop looking once a frame reads this well.
 GOOD_ENOUGH = 0.75
+#: How many frames to try from a source that is not the running game. A replay
+#: directory has no reward screen "coming"; there is nothing to wait for.
+REPLAY_FRAMES = 6
 #: How many unreadable reward screens to keep on disk.
 KEPT_FAILURES = 3
-#: How long to keep reading *new* frames when the buffer held nothing.
-#:
-#: The buffer exists because Wine can deliver the log line late. It can also
-#: arrive early: Warframe writes "Got rewards" when the client receives them,
-#: which is before the panel has finished animating in — so the frames worth
-#: reading do not exist yet. Looking only backwards meant waiting for the
-#: *next* trigger line, several seconds into a ten-second screen.
-FORWARD_SECONDS = 8.0
 #: How long after a reading to ignore further triggers.
 #:
 #: One reward screen produces several trigger lines, seconds apart. Once one of
@@ -59,20 +71,14 @@ class _Search:
         self.scanned = 0
         self.newest: Shot | None = None
         self.found = False
-        self._read: set[float] = set()
+        #: Time spent inside the backend, for the log: this is the part of a
+        #: burst the game can feel.
+        self.grab_seconds = 0.0
 
-    def consider(self, shot: Shot | None) -> bool:
+    def consider(self, shot: Shot) -> bool:
         """Read one frame. True when it is good enough to stop looking."""
-        if shot is None or shot.captured_at in self._read:
-            return False
-        self._read.add(shot.captured_at)
         self.scanned += 1
-        # Genuinely the newest frame looked at, not the first: the backward
-        # pass runs newest-first and the forward one oldest-first, and it is
-        # this frame that gets kept when nothing read.
-        if self.newest is None or shot.captured_at > self.newest.captured_at:
-            self.newest = shot
-
+        self.newest = shot
         result = self.session.read(shot.frame, relic=self.relic)
         rank = (len(result.identified), result.confidence)
         if rank > self.best_rank:
@@ -81,82 +87,148 @@ class _Search:
             self.found = True
         return bool(result.ok and result.confidence >= GOOD_ENOUGH)
 
+    @property
+    def grab_ms(self) -> float:
+        return 1000.0 * self.grab_seconds / self.scanned if self.scanned else 0.0
+
 
 class LiveRunner:
-    """Capture loop plus log watcher, feeding a Session."""
+    """The log watcher, and the burst of capture each reward line sets off."""
 
     def __init__(
         self,
         session: Session,
         log_path: Path,
         *,
-        fps: float = CAPTURE_FPS,
-        lookback: float = LOOKBACK_SECONDS,
-        max_frames_scanned: int = 6,
+        fps: float = BURST_FPS,
+        burst_seconds: float = BURST_SECONDS,
+        burst_limit: float = BURST_LIMIT_SECONDS,
+        improve_seconds: float = IMPROVE_SECONDS,
         on_result: Callable[[dict[str, Any]], None] | None = None,
         on_problem: Callable[[str], None] | None = None,
         keep_failures: bool = True,
-        forward_seconds: float = FORWARD_SECONDS,
         settle_seconds: float = SETTLE_SECONDS,
     ) -> None:
         self.session = session
-        self.buffer = session.buffer or RingBuffer(seconds=lookback)
-        session.buffer = self.buffer
         self.fps = fps
-        self.lookback = lookback
-        self.max_frames_scanned = max_frames_scanned
+        self.burst_seconds = burst_seconds
+        self.burst_limit = burst_limit
+        self.improve_seconds = improve_seconds
         self.on_result = on_result
         self.on_problem = on_problem
         self.keep_failures = keep_failures
-        self.forward_seconds = forward_seconds
         self.settle_seconds = settle_seconds
         self._last_success = 0.0
         self.watcher = LogWatcher(log_path, self._on_reward)
         self._stop = threading.Event()
-        self._capture_thread: threading.Thread | None = None
+        self._lock = threading.Lock()
+        self._burst: threading.Thread | None = None
+        self._deadline = 0.0
+        self._hard_deadline = 0.0
 
     def start(self) -> None:
         self._stop.clear()
-        self._capture_thread = threading.Thread(
-            target=self._capture_loop, name="capture", daemon=True
-        )
-        self._capture_thread.start()
         self.watcher.start()
 
     def stop(self) -> None:
         self._stop.set()
         self.watcher.stop()
-        if self._capture_thread is not None:
-            self._capture_thread.join(timeout=2.0)
-            self._capture_thread = None
+        with self._lock:
+            burst, self._burst = self._burst, None
+        if burst is not None:
+            burst.join(timeout=2.0)
 
-    def _capture_loop(self) -> None:
-        interval = 1.0 / self.fps
+    @property
+    def capturing(self) -> bool:
+        """Whether a burst is running — the only time frames are being grabbed."""
+        with self._lock:
+            return self._burst is not None and self._burst.is_alive()
+
+    def _on_reward(self, event: RewardEvent) -> None:
+        """A reward line landed: start a burst, or keep the running one going.
+
+        The burst gets a thread of its own so the watcher keeps reading the log
+        while it runs. A reward screen writes several trigger lines; handled in
+        line, the later ones would queue behind a burst that failed and each
+        set off another, for a screen that had already gone.
+        """
+        with self._lock:
+            if self._burst is not None and self._burst.is_alive():
+                # Another line for the screen already being watched. It is the
+                # game saying the screen is still on its way or still up.
+                self._deadline = min(
+                    max(self._deadline, time.monotonic() + self.burst_seconds),
+                    self._hard_deadline,
+                )
+                return
+            self._burst = threading.Thread(
+                target=self._handle, args=(event,), name="reward-burst", daemon=True
+            )
+            self._burst.start()
+
+    def _handle(self, event: RewardEvent) -> None:
+        try:
+            payload = self.scan_for(event)
+            if payload and self.on_result:
+                self.on_result(payload)
+        except Exception:
+            # One failed scan must not cost every later trigger.
+            log.exception("handling a reward trigger failed")
+
+    def _capture_until_read(self, search: _Search) -> None:
+        """Grab and read the reward band until a frame reads or time runs out."""
+        live = self.session.live_capture
+        interval = 1.0 / max(self.fps, 0.1) if live else 0.0
+        now = time.monotonic()
+        with self._lock:
+            self._deadline = now + self.burst_seconds
+            self._hard_deadline = now + max(self.burst_limit, self.burst_seconds)
+        improve_by: float | None = None
+
         while not self._stop.is_set():
             started = time.monotonic()
+            with self._lock:
+                deadline = self._deadline
+            if improve_by is not None:
+                deadline = min(deadline, improve_by)
+            if started >= deadline:
+                return
+            if not live and search.scanned >= REPLAY_FRAMES:
+                return
+
+            frame: Frame | None = None
             try:
-                # Re-read each pass: a client that started before the game may
-                # acquire a backend after this loop is already running.
-                if (backend := self.session.backend) is not None:
-                    if (frame := backend.grab()) is not None:
-                        self.buffer.add(frame)
-            except Exception as exc:  # a backend dying must not kill the loop
+                # Asked for each pass: a client that started before the game
+                # may only acquire a backend, or the window, mid-burst.
+                frame = self.session.grab_panel()
+            except Exception as exc:  # a backend dying must not kill the burst
                 log.warning("capture failed: %s", exc)
+            if frame is not None:
+                search.grab_seconds += time.monotonic() - started
+                if search.consider(Shot(frame=frame, captured_at=started)):
+                    return
+                if search.found and improve_by is None:
+                    improve_by = time.monotonic() + self.improve_seconds
+            elif not live:
+                # No backend, or a replay that has run out: nothing is coming.
+                return
             self._stop.wait(max(0.0, interval - (time.monotonic() - started)))
 
-    def _watch_forward(self, search: _Search) -> None:
-        """Read frames as they are captured, until one shows the rewards.
+    def _failure_frame(self, search: _Search) -> Shot | None:
+        """The frame to keep when nothing read: the whole window if possible.
 
-        Cheap to sit in: the capture thread keeps filling the buffer either
-        way, and this only reads frames it has not read already.
+        The burst only ever held the reward band, and "the band was in the
+        wrong place" — a wrong interface scale, an odd resolution — is exactly
+        the fault a band-only picture cannot show. One full grab, at a moment
+        the player is looking at a reward screen rather than playing.
         """
-        deadline = time.monotonic() + self.forward_seconds
-        interval = 1.0 / max(self.fps, 1.0)
-        while not self._stop.is_set() and time.monotonic() < deadline:
-            self._stop.wait(interval)
-            if search.consider(self.buffer.newest()):
-                log.info("reward screen appeared after the trigger, %d frame(s) in", search.scanned)
-                return
+        if self.session.live_capture and self.session.backend is not None:
+            try:
+                if (frame := self.session.backend.grab()) is not None:
+                    return Shot(frame=frame, captured_at=time.monotonic())
+            except Exception as exc:
+                log.warning("could not grab a full frame to keep: %s", exc)
+        return search.newest
 
     def _keep_failure(self, shot: Shot | None) -> Path | None:
         """Write a reward screen we could not read, for scanning afterwards.
@@ -194,17 +266,11 @@ class LiveRunner:
         if self.on_problem is not None:
             self.on_problem(message)
 
-    def _on_reward(self, event: RewardEvent) -> None:
-        payload = self.scan_for(event)
-        if payload and self.on_result:
-            self.on_result(payload)
-
     def scan_for(self, event: RewardEvent) -> dict[str, Any] | None:
-        """Find the best reading among captured frames and price it.
+        """Capture the reward screen this line announced, read it and price it.
 
-        Backwards through what is already buffered, then — if none of it showed
-        rewards — forwards through frames as they arrive, because the trigger
-        can land on either side of the panel appearing.
+        Blocks for as long as the burst runs — up to `burst_seconds` when
+        nothing reads. `_on_reward` is what runs it off the watcher's thread.
         """
         since_success = time.monotonic() - self._last_success
         if since_success < self.settle_seconds:
@@ -216,32 +282,31 @@ class LiveRunner:
             log.debug("log named relic %r, which is not in the catalog", event.relic)
 
         search = _Search(self.session, relic)
-        for shot in self.buffer.recent(seconds=self.lookback):
-            if search.scanned >= self.max_frames_scanned:
-                break
-            if search.consider(shot):
-                break
+        self._capture_until_read(search)
+        waited = time.monotonic() - event.seen_at
 
-        if not search.found and self.forward_seconds > 0 and self.session.live_capture:
-            self._watch_forward(search)
-
-        best, scanned, newest = search.best, search.scanned, search.newest
+        best, scanned = search.best, search.scanned
         if best is None or not best.rewards:
             # Distinguish "could not read the rewards" from "there was nothing to
-            # read": an empty buffer means capture is broken, not OCR, and that
-            # is the one failure a silent app makes impossible to guess at.
+            # read": no frames means capture is broken, not OCR, and that is the
+            # one failure a silent app makes impossible to guess at.
             if not scanned:
                 self._report(
                     "Reward screen detected, but no frames were captured "
                     f"({self.session.describe_source()})"
                 )
                 log.warning(
-                    "reward trigger fired with an empty frame buffer — nothing is "
-                    "being captured (source: %s)",
+                    "reward trigger fired and %.1fs of trying captured nothing "
+                    "(source: %s)",
+                    waited,
                     self.session.describe_source(),
                 )
             else:
-                saved = self._keep_failure(newest)
+                saved = (
+                    self._keep_failure(self._failure_frame(search))
+                    if self.keep_failures
+                    else None
+                )
                 frames = "frame" if scanned == 1 else "frames"
                 where = f" — frame saved to {saved}" if saved else ""
                 self._report(
@@ -249,17 +314,26 @@ class LiveRunner:
                     f"did not read{where}"
                 )
                 log.info(
-                    "reward trigger fired but no buffered frame showed rewards "
-                    "(%d checked)%s",
+                    "reward trigger fired but no frame showed rewards "
+                    "(%d captured over %.1fs, %.0f ms per grab)%s",
                     scanned,
+                    waited,
+                    search.grab_ms,
                     f"; saved {saved}" if saved else "",
                 )
             return None
+        # The numbers here are the measurement the burst's constants are waiting
+        # on: how long after the line the panel became readable, and what a
+        # grab costs.
         log.info(
-            "reward screen read from %d frame(s), %d/%d identified",
+            "reward screen read %.1fs after the trigger, on frame %d: "
+            "%d/%d identified, confidence %.2f, %.0f ms per grab",
+            waited,
             scanned,
             len(best.identified),
             len(best.rewards),
+            best.confidence,
+            search.grab_ms,
         )
         self._last_success = time.monotonic()
         return self.session.price_and_publish(best, source="ee.log")

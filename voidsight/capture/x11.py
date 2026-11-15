@@ -18,7 +18,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from voidsight.capture.base import CaptureError, Frame
+from voidsight.capture.base import CaptureError, Frame, Region
 
 log = logging.getLogger(__name__)
 
@@ -187,7 +187,37 @@ class X11Backend:
         self.window_info = None
         return None
 
-    def grab(self) -> Frame | None:
+    def size(self) -> tuple[int, int] | None:
+        """(width, height) of the game window right now, or None without one.
+
+        One round trip, no pixels: this is how a caller works out which part of
+        the window to ask for before asking for it.
+        """
+        if self._window is None and self.find_window() is None:
+            return None
+        try:
+            geometry = self._window.get_geometry()
+        except Exception as exc:
+            self._forget_window(exc)
+            return None
+        return int(geometry.width), int(geometry.height)
+
+    def _forget_window(self, exc: Exception) -> None:
+        # Nearly always the window going away mid-session — the game closed,
+        # or Proton replaced it. Forget it so the next grab finds its
+        # successor instead of retrying a dead id forever.
+        log.warning("X11 capture failed (%s); looking for the window again", exc)
+        self._window = None
+        self.window_info = None
+
+    def grab(self, region: Region | None = None) -> Frame | None:
+        """The window's contents, or just `region` of them on a black frame.
+
+        GetImage makes the X server read the pixels back from the GPU and push
+        them down a socket, and the game pays for that in frame time roughly in
+        proportion to the area asked for. Asking for the reward band instead of
+        the window is most of what keeps a grab from being felt in game.
+        """
         if self._window is None and self.find_window() is None:
             return None
         # Announced here rather than on discovery: game detection builds a
@@ -198,28 +228,37 @@ class X11Backend:
             self._announced = self.window_info.id
         try:
             geometry = self._window.get_geometry()
+            width, height = int(geometry.width), int(geometry.height)
+            wanted = Region(0, 0, width, height)
+            if region is not None:
+                # A region that misses the window entirely is a caller working
+                # from a stale size; the whole window is the safe answer.
+                wanted = region.clamped(width, height) or wanted
             raw = self._window.get_image(
-                0, 0, geometry.width, geometry.height, 2, 0xFFFFFFFF  # 2 = ZPixmap
+                wanted.x, wanted.y, wanted.width, wanted.height, 2, 0xFFFFFFFF  # 2 = ZPixmap
             )
         except Exception as exc:
-            # Nearly always the window going away mid-session — the game closed,
-            # or Proton replaced it. Forget it so the next grab finds its
-            # successor instead of retrying a dead id forever.
-            log.warning("X11 capture failed (%s); looking for the window again", exc)
-            self._window = None
-            self.window_info = None
+            self._forget_window(exc)
             return None
 
         data = raw.data
         if isinstance(data, str):  # older python-xlib returns str
             data = data.encode("latin-1")
         pixels = np.frombuffer(data, dtype=np.uint8)
-        expected = geometry.width * geometry.height
+        expected = wanted.width * wanted.height
         if pixels.size < expected * 3:
             log.warning("short image data from X11 (%d bytes)", pixels.size)
             return None
 
         channels = pixels.size // expected
-        image = pixels[: expected * channels].reshape(geometry.height, geometry.width, channels)
+        image = pixels[: expected * channels].reshape(wanted.height, wanted.width, channels)
         # X gives BGRX/BGR; drop padding and flip to RGB.
-        return np.ascontiguousarray(image[:, :, 2::-1] if channels >= 3 else image)
+        rgb = image[:, :, 2::-1] if channels >= 3 else image
+        if wanted.width == width and wanted.height == height:
+            return np.ascontiguousarray(rgb)
+        # Everything downstream places the panel by the size of the frame, so a
+        # partial grab is handed over at full size with the rest left black.
+        # The zeros are untouched pages: this costs the copy of the band only.
+        frame = np.zeros((height, width, rgb.shape[2]), dtype=np.uint8)
+        frame[wanted.y : wanted.y + wanted.height, wanted.x : wanted.x + wanted.width] = rgb
+        return frame

@@ -370,7 +370,7 @@ def _build_backend(args: argparse.Namespace, config) -> object | None:
 def _watch(args: argparse.Namespace) -> int:
     from voidsight.app.server import Session
     from voidsight.app.state import ScanStore
-    from voidsight.capture.base import CaptureError, RingBuffer
+    from voidsight.capture.base import CaptureError
     from voidsight.config import Config
     from voidsight.live import LiveRunner
     from voidsight.pricing.market import MarketClient
@@ -413,7 +413,6 @@ def _watch(args: argparse.Namespace) -> int:
         config=config,
         store=ScanStore(),
         backend=backend,
-        buffer=RingBuffer(),
     )
     runner = LiveRunner(session, log_path, on_result=_print_payload)
 
@@ -434,7 +433,7 @@ def _watch(args: argparse.Namespace) -> int:
 def _app(args: argparse.Namespace) -> int:
     from voidsight.app.server import Session
     from voidsight.app.state import ScanStore
-    from voidsight.capture.base import CaptureError, RingBuffer
+    from voidsight.capture.base import CaptureError
     from voidsight.config import Config
     from voidsight.instance import SingleInstance
     from voidsight.pricing.market import MarketClient
@@ -478,7 +477,6 @@ def _app(args: argparse.Namespace) -> int:
         config=config,
         store=ScanStore(),
         backend=backend,
-        buffer=RingBuffer(),
     )
     log_path = None if args.no_watch else find_log(args.log_path or config.log_path)
 
@@ -581,7 +579,7 @@ def _serve(args: argparse.Namespace) -> int:
 
     from voidsight.app.server import Session, create_app
     from voidsight.app.state import ScanStore
-    from voidsight.capture.base import CaptureError, RingBuffer
+    from voidsight.capture.base import CaptureError
     from voidsight.config import Config
     from voidsight.pricing.market import MarketClient
     from voidsight.vision import ocr, pipeline
@@ -616,7 +614,6 @@ def _serve(args: argparse.Namespace) -> int:
         config=config,
         store=ScanStore(),
         backend=backend,
-        buffer=RingBuffer(),
     )
     app = create_app(session)
 

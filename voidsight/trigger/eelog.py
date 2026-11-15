@@ -5,11 +5,12 @@ what makes scanning automatic instead of a hotkey press.
 
 Two Linux-specific problems shape this module. First, the log lives inside a
 Proton prefix, whose path depends on where Steam put the library — so it is
-discovered rather than assumed. Second, Wine buffers writes to it, so the line
-can land noticeably after the screen appeared, and occasionally only once the
-buffer flushes. That is why the trigger reports *when* it saw the line, and why
-callers scan backwards through buffered frames instead of grabbing one at the
-moment of notification.
+discovered rather than assumed. Second, the line does not coincide with the
+screen. Wine buffers writes to the log, which is how other Linux tools came to
+see it late; on the one machine measured it lands *early*, before the panel has
+animated in. That is why the trigger reports *when* it saw the line, and why the
+caller watches the screen for a while afterwards instead of grabbing one frame
+at the moment of notification. Nothing is captured until a line lands.
 
 The trigger strings come from WFInfo; see NOTICE.
 """

@@ -1,8 +1,7 @@
-"""The live path: a log trigger searching back through buffered frames."""
+"""The live path: a log trigger setting off a burst of capture."""
 
 from __future__ import annotations
 
-import threading
 import time
 
 import numpy as np
@@ -12,10 +11,10 @@ from tests.test_app import market_stub
 from tests.test_catalog import FILTERED_ITEMS, MARKET_ITEMS, PRICES
 from voidsight.app.server import Session
 from voidsight.app.state import ScanStore
-from voidsight.capture.base import RingBuffer
+from voidsight.capture.base import Region
 from voidsight.config import Config
 from voidsight.data import catalog as C
-from voidsight.live import LiveRunner
+from voidsight.live import REPLAY_FRAMES, LiveRunner
 from voidsight.trigger.eelog import RewardEvent
 from voidsight.vision import match as match_module
 from voidsight.vision.pipeline import Reward, ScanResult
@@ -68,116 +67,283 @@ class ScriptedScanner:
         return self.by_value.get(value, ScanResult())
 
 
-def build(catalog: C.Catalog, scanner, tmp_path, **kwargs) -> tuple[LiveRunner, Session]:
+class FrameSource:
+    """A capture backend serving a prepared sequence of frames.
+
+    Each grab hands out the next value; the last one repeats, the way a screen
+    stays up. A None in the sequence is a grab that found nothing to capture.
+    """
+
+    def __init__(self, values, *, name: str = "x11", size=None) -> None:
+        self.name = name
+        self.pending = list(values)
+        self._size = size
+        self.regions: list[Region | None] = []
+
+    @property
+    def grabs(self) -> int:
+        return len(self.regions)
+
+    def size(self):
+        return self._size
+
+    def grab(self, region=None):
+        self.regions.append(region)
+        if not self.pending:
+            return None
+        value = self.pending.pop(0) if len(self.pending) > 1 else self.pending[0]
+        return None if value is None else frame(value)
+
+    def close(self) -> None:
+        pass
+
+
+def build(
+    catalog: C.Catalog, scanner, tmp_path, frames=None, **kwargs
+) -> tuple[LiveRunner, Session]:
     # Off unless a test asks for it: this writes into the real state directory,
     # and a test suite has no business leaving PNGs in someone's home.
     kwargs.setdefault("keep_failures", False)
+    # Real bursts are paced for a game and last as long as a reward screen.
+    kwargs.setdefault("fps", 200.0)
+    kwargs.setdefault("burst_seconds", 0.3)
+    kwargs.setdefault("improve_seconds", 0.05)
     log_path = tmp_path / "EE.log"
     log_path.write_text("")
+    backend = frames if isinstance(frames, FrameSource) else None
+    if backend is None and frames is not None:
+        backend = FrameSource(frames)
     session = Session(
         scanner=scanner,
         market=market_stub(),
         config=Config(),
         store=ScanStore(),
-        backend=None,
-        buffer=RingBuffer(),
+        backend=backend,
     )
     return LiveRunner(session, log_path, **kwargs), session
 
 
-class TestBackscan:
-    def test_uses_an_older_frame_when_the_newest_is_blank(self, catalog, tmp_path):
-        # The reward screen was on frame 1; by the time the log line arrived the
-        # screen had gone (frame 2). This is the case Wine's log buffering causes.
-        good = result_for(catalog, ["Nidus Prime Chassis", "Bronco Prime Barrel"])
-        scanner = ScriptedScanner(catalog, {1: good, 2: ScanResult()})
-        runner, session = build(catalog, scanner, tmp_path)
-        session.buffer.add(frame(1))
-        session.buffer.add(frame(2))
+def trigger(relic: str | None = None) -> RewardEvent:
+    return RewardEvent(line="Got rewards", seen_at=time.monotonic(), relic=relic)
 
-        payload = runner.scan_for(RewardEvent(line="Got rewards", seen_at=time.monotonic()))
+
+class TestNothingIsCapturedUntilTheTrigger:
+    """Capture costs the game frame time, so there is none without a reason.
+
+    A capture loop running for the whole session showed up in Warframe's
+    performance graph as a spike on every grab. The only grabs now are the ones
+    a reward line asks for.
+    """
+
+    def test_a_running_client_does_not_grab(self, catalog, tmp_path):
+        runner, session = build(catalog, ScriptedScanner(catalog, {}), tmp_path, frames=[1])
+        runner.start()
+        try:
+            time.sleep(0.2)
+        finally:
+            runner.stop()
+        assert session.backend.grabs == 0
+        assert not runner.capturing
+
+    def test_a_reading_ends_the_burst(self, catalog, tmp_path):
+        good = result_for(catalog, ["Nidus Prime Chassis"])
+        scanner = ScriptedScanner(catalog, {1: good})
+        runner, session = build(catalog, scanner, tmp_path, frames=[1], burst_seconds=5.0)
+
+        started = time.monotonic()
+        assert runner.scan_for(trigger())
+        assert time.monotonic() - started < 1.0
+        assert session.backend.grabs == 1
+        time.sleep(0.1)
+        assert session.backend.grabs == 1
+
+    def test_only_the_reward_band_is_asked_for(self, catalog, tmp_path):
+        good = result_for(catalog, ["Nidus Prime Chassis"])
+        source = FrameSource([1], size=(3440, 1440))
+        runner, _ = build(catalog, ScriptedScanner(catalog, {1: good}), tmp_path, frames=source)
+
+        assert runner.scan_for(trigger())
+        # About a seventh of the window: the box the vision pipeline crops to.
+        assert source.regions == [Region(1075, 298, 1290, 560)]
+
+    def test_the_band_follows_the_interface_scale(self, catalog, tmp_path):
+        good = result_for(catalog, ["Nidus Prime Chassis"])
+        source = FrameSource([1], size=(1920, 1080))
+        runner, session = build(
+            catalog, ScriptedScanner(catalog, {1: good}), tmp_path, frames=source
+        )
+        session.config.ui_scale = 0.5
+
+        assert runner.scan_for(trigger())
+        assert source.regions == [Region(718, 382, 484, 210)]
+
+    def test_an_explicit_panel_region_is_what_gets_grabbed(self, catalog, tmp_path):
+        good = result_for(catalog, ["Nidus Prime Chassis"])
+        source = FrameSource([1], size=(2000, 1000))
+        runner, session = build(
+            catalog, ScriptedScanner(catalog, {1: good}), tmp_path, frames=source
+        )
+        session.config.panel_region = [0.25, 0.2, 0.5, 0.4]
+
+        assert runner.scan_for(trigger())
+        assert source.regions == [Region(500, 200, 1000, 400)]
+
+    def test_a_backend_of_unknown_size_is_asked_for_everything(self, catalog, tmp_path):
+        good = result_for(catalog, ["Nidus Prime Chassis"])
+        source = FrameSource([1], size=None)
+        runner, _ = build(catalog, ScriptedScanner(catalog, {1: good}), tmp_path, frames=source)
+
+        assert runner.scan_for(trigger())
+        assert source.regions == [None]
+
+
+class TestBurst:
+    """The trigger lands before the panel has rendered.
+
+    Warframe writes "Got rewards" when the client receives them; the screen
+    animates in afterwards and stays for about fifteen seconds. So the frames
+    worth reading are the ones after the line, and the burst reads them as they
+    come until one shows the rewards.
+    """
+
+    def test_reads_a_frame_that_arrives_after_the_trigger(self, catalog, tmp_path):
+        good = result_for(catalog, ["Nidus Prime Chassis", "Bronco Prime Barrel"])
+        scanner = ScriptedScanner(catalog, {7: good})
+        # Two grabs of the mission still on screen, then the panel.
+        runner, _ = build(catalog, scanner, tmp_path, frames=[1, 1, 7], burst_seconds=3.0)
+
+        payload = runner.scan_for(trigger())
         assert payload is not None
         assert [entry["name"] for entry in payload["rewards"]] == [
             "Nidus Prime Chassis Blueprint",
             "Bronco Prime Barrel",
         ]
-        # Newest first: the blank frame was tried before the good one.
-        assert scanner.seen == [2, 1]
+        assert scanner.seen == [1, 1, 7]
 
     def test_stops_at_the_first_confident_frame(self, catalog, tmp_path):
         good = result_for(catalog, ["Nidus Prime Chassis"])
         scanner = ScriptedScanner(catalog, {1: good, 2: good, 3: good})
-        runner, session = build(catalog, scanner, tmp_path)
-        for value in (1, 2, 3):
-            session.buffer.add(frame(value))
+        runner, _ = build(catalog, scanner, tmp_path, frames=[1, 2, 3])
 
-        runner.scan_for(RewardEvent(line="Got rewards", seen_at=time.monotonic()))
-        assert scanner.seen == [3]
+        runner.scan_for(trigger())
+        assert scanner.seen == [1]
 
-    def test_does_not_scan_more_frames_than_allowed(self, catalog, tmp_path):
+    def test_gives_up_after_the_deadline(self, catalog, tmp_path):
+        runner, _ = build(
+            catalog, ScriptedScanner(catalog, {}), tmp_path, frames=[1], burst_seconds=0.3
+        )
+
+        started = time.monotonic()
+        assert runner.scan_for(trigger()) is None
+        assert 0.2 < time.monotonic() - started < 3.0
+
+    def test_is_paced_rather_than_grabbing_flat_out(self, catalog, tmp_path):
         scanner = ScriptedScanner(catalog, {})
-        runner, session = build(catalog, scanner, tmp_path)
-        runner.max_frames_scanned = 2
-        for value in range(5):
-            session.buffer.add(frame(value))
+        runner, session = build(
+            catalog, scanner, tmp_path, frames=[1], fps=10.0, burst_seconds=0.45
+        )
 
-        assert runner.scan_for(RewardEvent(line="Got rewards", seen_at=time.monotonic())) is None
-        assert len(scanner.seen) == 2
+        runner.scan_for(trigger())
+        # Ten a second for under half a second: a handful, not hundreds.
+        assert 3 <= session.backend.grabs <= 6
 
-    def test_prefers_the_frame_that_identifies_more_rewards(self, catalog, tmp_path):
+    def test_keeps_looking_briefly_for_a_better_reading(self, catalog, tmp_path):
+        # The first frame to show rewards can be of a panel still fading in.
         partial = result_for(catalog, ["Nidus Prime Chassis", None], confidence=0.5)
         full = result_for(catalog, ["Nidus Prime Chassis", "Bronco Prime Barrel"], confidence=0.6)
-        scanner = ScriptedScanner(catalog, {1: full, 2: partial})
-        runner, session = build(catalog, scanner, tmp_path)
-        session.buffer.add(frame(1))
-        session.buffer.add(frame(2))
+        scanner = ScriptedScanner(catalog, {1: partial, 2: full})
+        runner, _ = build(
+            catalog, scanner, tmp_path, frames=[1, 2], improve_seconds=0.2, burst_seconds=5.0
+        )
 
-        payload = runner.scan_for(RewardEvent(line="Got rewards", seen_at=time.monotonic()))
+        started = time.monotonic()
+        payload = runner.scan_for(trigger())
         assert len([e for e in payload["rewards"] if e["matched"]]) == 2
-
-    def test_reports_nothing_when_no_frame_shows_rewards(self, catalog, tmp_path):
-        scanner = ScriptedScanner(catalog, {})
-        runner, session = build(catalog, scanner, tmp_path)
-        session.buffer.add(frame(1))
-        assert runner.scan_for(RewardEvent(line="Got rewards", seen_at=time.monotonic())) is None
-
-    def test_empty_buffer_is_not_an_error(self, catalog, tmp_path):
-        runner, _ = build(catalog, ScriptedScanner(catalog, {}), tmp_path)
-        assert runner.scan_for(RewardEvent(line="Got rewards", seen_at=time.monotonic())) is None
+        # ...but a so-so reading is shown soon, not held for the whole burst.
+        assert time.monotonic() - started < 2.0
 
     def test_passes_the_relic_from_the_log_to_the_scanner(self, catalog, tmp_path):
         good = result_for(catalog, ["Nidus Prime Chassis"])
         scanner = ScriptedScanner(catalog, {1: good})
-        runner, session = build(catalog, scanner, tmp_path)
-        session.buffer.add(frame(1))
+        runner, _ = build(catalog, scanner, tmp_path, frames=[1])
 
-        runner.scan_for(
-            RewardEvent(line="Got rewards", seen_at=time.monotonic(), relic="Axi A1")
-        )
+        runner.scan_for(trigger(relic="Axi A1"))
         assert scanner.relics[0] is not None
         assert scanner.relics[0].name == "Axi A1"
 
     def test_unknown_relic_does_not_stop_the_scan(self, catalog, tmp_path):
         good = result_for(catalog, ["Nidus Prime Chassis"])
         scanner = ScriptedScanner(catalog, {1: good})
-        runner, session = build(catalog, scanner, tmp_path)
-        session.buffer.add(frame(1))
+        runner, _ = build(catalog, scanner, tmp_path, frames=[1])
 
-        payload = runner.scan_for(
-            RewardEvent(line="Got rewards", seen_at=time.monotonic(), relic="Axi ZZ9")
-        )
-        assert payload is not None
+        assert runner.scan_for(trigger(relic="Axi ZZ9")) is not None
         assert scanner.relics[0] is None
 
     def test_result_is_published_to_the_store(self, catalog, tmp_path):
         good = result_for(catalog, ["Nidus Prime Chassis"])
-        scanner = ScriptedScanner(catalog, {1: good})
-        runner, session = build(catalog, scanner, tmp_path)
-        session.buffer.add(frame(1))
+        runner, session = build(catalog, ScriptedScanner(catalog, {1: good}), tmp_path, frames=[1])
 
-        runner.scan_for(RewardEvent(line="Got rewards", seen_at=time.monotonic()))
+        runner.scan_for(trigger())
         assert session.store.latest is not None
         assert session.store.latest["source"] == "ee.log"
+
+    def test_a_window_that_appears_mid_burst_is_used(self, catalog, tmp_path):
+        good = result_for(catalog, ["Nidus Prime Chassis"])
+        scanner = ScriptedScanner(catalog, {7: good})
+        runner, _ = build(
+            catalog, scanner, tmp_path, frames=[None, None, 7], burst_seconds=3.0
+        )
+
+        assert runner.scan_for(trigger()) is not None
+
+    def test_a_backend_that_raises_does_not_end_the_burst(self, catalog, tmp_path):
+        good = result_for(catalog, ["Nidus Prime Chassis"])
+
+        class Flaky(FrameSource):
+            def grab(self, region=None):
+                if not self.regions:
+                    self.regions.append(region)
+                    raise RuntimeError("BadMatch")
+                return super().grab(region)
+
+        runner, _ = build(
+            catalog, ScriptedScanner(catalog, {1: good}), tmp_path, frames=Flaky([1])
+        )
+        assert runner.scan_for(trigger()) is not None
+
+
+class TestReplayedSources:
+    """Saved screenshots are not a screen that is about to appear."""
+
+    def test_a_replay_is_read_without_waiting(self, catalog, tmp_path):
+        scanner = ScriptedScanner(catalog, {})
+        source = FrameSource([1], name="replay")
+        runner, _ = build(catalog, scanner, tmp_path, frames=source, fps=1.0, burst_seconds=30.0)
+
+        started = time.monotonic()
+        assert runner.scan_for(trigger()) is None
+        assert time.monotonic() - started < 1.0
+        assert len(scanner.seen) == REPLAY_FRAMES
+
+    def test_an_exhausted_replay_stops_at_once(self, catalog, tmp_path):
+        source = FrameSource([], name="replay")
+        runner, _ = build(
+            catalog, ScriptedScanner(catalog, {}), tmp_path, frames=source, burst_seconds=30.0
+        )
+
+        started = time.monotonic()
+        assert runner.scan_for(trigger()) is None
+        assert time.monotonic() - started < 1.0
+
+    def test_no_backend_is_not_waited_on(self, catalog, tmp_path):
+        runner, session = build(
+            catalog, ScriptedScanner(catalog, {}), tmp_path, burst_seconds=30.0
+        )
+        assert session.backend is None
+
+        started = time.monotonic()
+        assert runner.scan_for(trigger()) is None
+        assert time.monotonic() - started < 1.0
 
 
 class TestSilentFailures:
@@ -188,130 +354,51 @@ class TestSilentFailures:
     was nothing for the user to report and nothing in the window to read.
     """
 
-    def test_an_empty_buffer_is_reported_as_a_capture_problem(self, catalog, tmp_path):
+    def test_no_backend_is_reported_as_a_capture_problem(self, catalog, tmp_path):
         problems: list[str] = []
         runner, _ = build(
             catalog, ScriptedScanner(catalog, {}), tmp_path, on_problem=problems.append
         )
 
-        assert runner.scan_for(RewardEvent(line="Got rewards", seen_at=time.monotonic())) is None
+        assert runner.scan_for(trigger()) is None
         assert len(problems) == 1
+        assert "no frames were captured" in problems[0]
+
+    def test_a_window_that_never_appears_is_a_capture_problem(self, catalog, tmp_path):
+        problems: list[str] = []
+        runner, _ = build(
+            catalog,
+            ScriptedScanner(catalog, {}),
+            tmp_path,
+            frames=[None],
+            on_problem=problems.append,
+        )
+
+        assert runner.scan_for(trigger()) is None
         assert "no frames were captured" in problems[0]
 
     def test_unreadable_frames_are_reported_as_a_reading_problem(self, catalog, tmp_path):
         problems: list[str] = []
-        runner, session = build(
-            catalog, ScriptedScanner(catalog, {}), tmp_path, on_problem=problems.append
+        source = FrameSource([1], name="replay")
+        runner, _ = build(
+            catalog, ScriptedScanner(catalog, {}), tmp_path, frames=source,
+            on_problem=problems.append,
         )
-        session.buffer.add(frame(1))
 
-        assert runner.scan_for(RewardEvent(line="Got rewards", seen_at=time.monotonic())) is None
+        assert runner.scan_for(trigger()) is None
         # Frames existed and did not read: a different fault from having none.
-        assert "1 captured frame did not read" in problems[0]
+        assert f"{REPLAY_FRAMES} captured frames did not read" in problems[0]
 
     def test_a_good_scan_reports_no_problem(self, catalog, tmp_path):
         problems: list[str] = []
         good = result_for(catalog, ["Nidus Prime Chassis"])
-        runner, session = build(
-            catalog, ScriptedScanner(catalog, {1: good}), tmp_path, on_problem=problems.append
+        runner, _ = build(
+            catalog, ScriptedScanner(catalog, {1: good}), tmp_path, frames=[1],
+            on_problem=problems.append,
         )
-        session.buffer.add(frame(1))
 
-        assert runner.scan_for(RewardEvent(line="Got rewards", seen_at=time.monotonic()))
+        assert runner.scan_for(trigger())
         assert problems == []
-
-
-class TestForwardWatch:
-    """The trigger can land before the panel has rendered, not only after.
-
-    Warframe writes "Got rewards" when the client receives them; the screen
-    animates in afterwards. Looking only backwards meant the first trigger
-    always failed and the result waited for the *next* log line — seconds into
-    a screen that is only up for ten.
-    """
-
-    def live(self, session):
-        """Mark the session as capturing from the game, which gates the watch."""
-
-        class LiveBackend:
-            name = "x11"
-
-            def grab(self):
-                return None
-
-            def close(self):
-                pass
-
-        session.backend = LiveBackend()
-
-    def test_reads_a_frame_that_arrives_after_the_trigger(self, catalog, tmp_path):
-        good = result_for(catalog, ["Nidus Prime Chassis", "Bronco Prime Barrel"])
-        scanner = ScriptedScanner(catalog, {7: good})
-        runner, session = build(catalog, scanner, tmp_path, forward_seconds=3.0)
-        self.live(session)
-        runner.fps = 50.0
-        # Nothing buffered yet: the screen is not up at the moment of the line.
-        session.buffer.add(frame(1))
-
-        def land_the_screen():
-            time.sleep(0.2)
-            session.buffer.add(frame(7))
-
-        thread = threading.Thread(target=land_the_screen, daemon=True)
-        thread.start()
-        payload = runner.scan_for(RewardEvent(line="Got rewards", seen_at=time.monotonic()))
-        thread.join()
-
-        assert payload is not None
-        assert [entry["name"] for entry in payload["rewards"]] == [
-            "Nidus Prime Chassis Blueprint",
-            "Bronco Prime Barrel",
-        ]
-
-    def test_gives_up_after_the_deadline(self, catalog, tmp_path):
-        runner, session = build(catalog, ScriptedScanner(catalog, {}), tmp_path,
-                                forward_seconds=0.3)
-        self.live(session)
-        runner.fps = 50.0
-        session.buffer.add(frame(1))
-
-        started = time.monotonic()
-        assert runner.scan_for(RewardEvent(line="Got rewards", seen_at=time.monotonic())) is None
-        elapsed = time.monotonic() - started
-        assert 0.2 < elapsed < 3.0
-
-    def test_no_waiting_when_nothing_is_capturing(self, catalog, tmp_path):
-        """A replayed or backend-less session has no new frames coming."""
-        runner, session = build(catalog, ScriptedScanner(catalog, {}), tmp_path,
-                                forward_seconds=5.0)
-        assert session.backend is None
-        session.buffer.add(frame(1))
-
-        started = time.monotonic()
-        assert runner.scan_for(RewardEvent(line="Got rewards", seen_at=time.monotonic())) is None
-        assert time.monotonic() - started < 1.0
-
-    def test_a_readable_buffer_does_not_wait_at_all(self, catalog, tmp_path):
-        good = result_for(catalog, ["Nidus Prime Chassis"])
-        runner, session = build(catalog, ScriptedScanner(catalog, {1: good}), tmp_path,
-                                forward_seconds=5.0)
-        self.live(session)
-        session.buffer.add(frame(1))
-
-        started = time.monotonic()
-        assert runner.scan_for(RewardEvent(line="Got rewards", seen_at=time.monotonic()))
-        assert time.monotonic() - started < 1.0
-
-    def test_a_frame_is_never_read_twice(self, catalog, tmp_path):
-        scanner = ScriptedScanner(catalog, {})
-        runner, session = build(catalog, scanner, tmp_path, forward_seconds=0.4)
-        self.live(session)
-        runner.fps = 50.0
-        session.buffer.add(frame(1))
-
-        runner.scan_for(RewardEvent(line="Got rewards", seen_at=time.monotonic()))
-        # The buffer never gained a frame, so the one frame is read once.
-        assert scanner.seen == [1]
 
 
 class TestSettling:
@@ -321,28 +408,28 @@ class TestSettling:
         good = result_for(catalog, ["Nidus Prime Chassis"])
         scanner = ScriptedScanner(catalog, {1: good})
         problems: list[str] = []
+        # The screen is read, and is gone by the time the next line lands.
         runner, session = build(
-            catalog, scanner, tmp_path, on_problem=problems.append, settle_seconds=30.0
+            catalog, scanner, tmp_path, frames=[1, 2],
+            on_problem=problems.append, settle_seconds=30.0,
         )
-        session.buffer.add(frame(1))
 
-        assert runner.scan_for(RewardEvent(line="Got rewards", seen_at=time.monotonic()))
-        session.buffer.clear()
-        # The screen is on its way out by the time the next line lands; without
-        # settling this reports a failure to read what was just read.
-        assert runner.scan_for(RewardEvent(line="Got rewards", seen_at=time.monotonic())) is None
+        assert runner.scan_for(trigger())
+        # Without settling this grabs again and reports a failure to read what
+        # was just read.
+        assert runner.scan_for(trigger()) is None
         assert problems == []
         assert scanner.seen == [1]
+        assert session.backend.grabs == 1
 
     def test_a_later_mission_still_scans(self, catalog, tmp_path):
         good = result_for(catalog, ["Nidus Prime Chassis"])
         scanner = ScriptedScanner(catalog, {1: good, 2: good})
-        runner, session = build(catalog, scanner, tmp_path, settle_seconds=0.0)
-        session.buffer.add(frame(1))
-        assert runner.scan_for(RewardEvent(line="Got rewards", seen_at=time.monotonic()))
-        session.buffer.clear()
-        session.buffer.add(frame(2))
-        assert runner.scan_for(RewardEvent(line="Got rewards", seen_at=time.monotonic()))
+        runner, _ = build(catalog, scanner, tmp_path, frames=[1, 2], settle_seconds=0.0)
+
+        assert runner.scan_for(trigger())
+        assert runner.scan_for(trigger())
+        assert scanner.seen == [1, 2]
 
 
 class TestKeptFailures:
@@ -351,33 +438,54 @@ class TestKeptFailures:
     def test_an_unread_frame_is_saved(self, catalog, tmp_path, monkeypatch):
         monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
         problems: list[str] = []
-        runner, session = build(
+        runner, _ = build(
             catalog,
             ScriptedScanner(catalog, {}),
             tmp_path,
+            frames=[1],
             on_problem=problems.append,
             keep_failures=True,
         )
-        session.buffer.add(frame(1))
 
-        assert runner.scan_for(RewardEvent(line="Got rewards", seen_at=time.monotonic())) is None
+        assert runner.scan_for(trigger()) is None
         saved = sorted((tmp_path / "voidsight" / "unread").glob("reward-*.png"))
         assert len(saved) == 1
         assert saved[0].name in problems[0]
+
+    def test_the_frame_kept_is_the_whole_window(self, catalog, tmp_path, monkeypatch):
+        """The burst only saw the band; a misplaced band needs the full picture."""
+        monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
+        source = FrameSource([1], size=(3440, 1440))
+        runner, _ = build(
+            catalog, ScriptedScanner(catalog, {}), tmp_path, frames=source, keep_failures=True
+        )
+
+        assert runner.scan_for(trigger()) is None
+        assert all(region is not None for region in source.regions[:-1])
+        assert source.regions[-1] is None
+
+    def test_no_full_grab_when_failures_are_not_kept(self, catalog, tmp_path):
+        source = FrameSource([1], size=(3440, 1440))
+        runner, _ = build(
+            catalog, ScriptedScanner(catalog, {}), tmp_path, frames=source, keep_failures=False
+        )
+
+        assert runner.scan_for(trigger()) is None
+        assert all(region is not None for region in source.regions)
 
     def test_only_a_few_are_kept(self, catalog, tmp_path, monkeypatch):
         import time as time_module
 
         monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
-        runner, session = build(
-            catalog, ScriptedScanner(catalog, {}), tmp_path, keep_failures=True
+        source = FrameSource([1], name="replay")
+        runner, _ = build(
+            catalog, ScriptedScanner(catalog, {}), tmp_path, frames=source, keep_failures=True
         )
         stamps = iter([f"2026091{n}-000000" for n in range(6)])
         monkeypatch.setattr(time_module, "strftime", lambda *a: next(stamps))
 
         for _ in range(5):
-            session.buffer.add(frame(1))
-            runner.scan_for(RewardEvent(line="Got rewards", seen_at=time.monotonic()))
+            runner.scan_for(trigger())
 
         kept = sorted((tmp_path / "voidsight" / "unread").glob("reward-*.png"))
         assert len(kept) == 3
@@ -390,44 +498,96 @@ class TestKeptFailures:
             catalog, ScriptedScanner(catalog, {}), tmp_path, keep_failures=True
         )
 
-        assert runner.scan_for(RewardEvent(line="Got rewards", seen_at=time.monotonic())) is None
+        assert runner.scan_for(trigger()) is None
         assert not (tmp_path / "voidsight" / "unread").exists()
 
 
-class TestCaptureLoop:
-    def test_survives_having_no_backend_yet(self, catalog, tmp_path):
-        """The loop starts before the game does, so it may have nothing to ask."""
-        runner, session = build(catalog, ScriptedScanner(catalog, {}), tmp_path)
-        assert session.backend is None
-        runner.fps = 50.0
+class TestTriggerFromTheLog:
+    """End to end: a line in EE.log, a burst, a result."""
+
+    def wait_for(self, condition, seconds: float = 3.0) -> bool:
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            if condition():
+                return True
+            time.sleep(0.01)
+        return False
+
+    def test_a_reward_line_produces_a_result(self, catalog, tmp_path):
+        good = result_for(catalog, ["Nidus Prime Chassis"])
+        results: list[dict] = []
+        runner, session = build(
+            catalog, ScriptedScanner(catalog, {7: good}), tmp_path, frames=[1, 7],
+            on_result=results.append, burst_seconds=3.0,
+        )
+        runner.watcher.interval = 0.01
         runner.start()
         try:
-            time.sleep(0.1)
+            assert session.backend.grabs == 0
+            with (tmp_path / "EE.log").open("a") as handle:
+                handle.write("5478.855 Sys [Info]: Got rewards\n")
+            assert self.wait_for(lambda: results)
         finally:
             runner.stop()
-        assert len(session.buffer) == 0
+        assert results[0]["rewards"][0]["name"] == "Nidus Prime Chassis Blueprint"
 
-    def test_picks_up_a_backend_that_arrives_late(self, catalog, tmp_path):
-        """A backend set after start() must be used without a restart."""
-
-        class LateBackend:
-            name = "x11"
-
-            def grab(self):
-                return frame(1)
-
-            def close(self):
-                pass
-
-        runner, session = build(catalog, ScriptedScanner(catalog, {}), tmp_path)
-        runner.fps = 50.0
-        runner.start()
+    def test_the_watcher_is_not_held_up_by_a_burst(self, catalog, tmp_path):
+        runner, _ = build(
+            catalog, ScriptedScanner(catalog, {}), tmp_path, frames=[1],
+            fps=20.0, burst_seconds=1.0,
+        )
         try:
-            time.sleep(0.05)
-            session.backend = LateBackend()
-            deadline = time.monotonic() + 2.0
-            while not len(session.buffer) and time.monotonic() < deadline:
-                time.sleep(0.02)
+            started = time.monotonic()
+            runner._on_reward(trigger())
+            assert time.monotonic() - started < 0.5
+            assert runner.capturing
         finally:
             runner.stop()
-        assert len(session.buffer) > 0
+
+    def test_more_lines_extend_the_burst_rather_than_starting_another(self, catalog, tmp_path):
+        scanner = ScriptedScanner(catalog, {})
+        problems: list[str] = []
+        runner, _ = build(
+            catalog, scanner, tmp_path, frames=[1], fps=20.0,
+            burst_seconds=0.4, burst_limit=5.0, on_problem=problems.append,
+        )
+        try:
+            started = time.monotonic()
+            runner._on_reward(trigger())
+            first = runner._burst
+            time.sleep(0.25)
+            runner._on_reward(trigger())
+            assert runner._burst is first
+            assert self.wait_for(lambda: not runner.capturing)
+            # Ran past its own 0.4s because the second line said "still up".
+            assert time.monotonic() - started > 0.55
+        finally:
+            runner.stop()
+        # One screen, one burst, one report.
+        assert len(problems) == 1
+
+    def test_extension_is_bounded(self, catalog, tmp_path):
+        runner, _ = build(
+            catalog, ScriptedScanner(catalog, {}), tmp_path, frames=[1], fps=20.0,
+            burst_seconds=0.2, burst_limit=0.5,
+        )
+        try:
+            started = time.monotonic()
+            runner._on_reward(trigger())
+            while runner.capturing and time.monotonic() - started < 3.0:
+                runner._on_reward(trigger())
+                time.sleep(0.05)
+            assert time.monotonic() - started < 1.5
+        finally:
+            runner.stop()
+
+    def test_stopping_ends_a_burst(self, catalog, tmp_path):
+        runner, _ = build(
+            catalog, ScriptedScanner(catalog, {}), tmp_path, frames=[1], fps=20.0,
+            burst_seconds=30.0,
+        )
+        runner._on_reward(trigger())
+        assert runner.capturing
+        burst = runner._burst
+        runner.stop()
+        assert not burst.is_alive()

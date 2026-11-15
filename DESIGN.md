@@ -11,6 +11,74 @@ without touching this file is refused by `.claude/hooks/check-design-change.sh`.
 
 ---
 
+## Capture happens on the trigger, and only of the reward band
+
+**Decided:** nothing is captured until `EE.log` announces a reward screen. A
+reward line starts a *burst*: two grabs a second of the reward band only, each
+read as it lands, until one reads at `GOOD_ENOUGH` or `BURST_SECONDS = 15` have
+passed. Further reward lines during a burst extend it (to at most
+`BURST_LIMIT_SECONDS = 40`) instead of starting another. The ring buffer and the
+backward search are gone. This replaces the capture half of "The reward trigger
+fires before the panel is on screen", below.
+
+**Why.** The capture loop ran at 6 fps for the whole session and the game paid
+for it: a regular ~5 ms spike in Warframe's own performance graph and dropped
+frames, both gone the instant voidsight was closed. Each grab was a synchronous
+`GetImage` of the full window — the X server reading 3440x1440 back from the GPU
+and pushing ~14 MiB down a socket — and the loop held ~567 MiB of frames besides.
+
+All of that bought insurance against a log line arriving *after* the reward
+screen had gone. In every session on record the line arrives first: 2026-09-12
+21:02, first trigger at :44, panel fully up in the frame saved at :48 and still
+up at :58. A capture that starts on the line has the whole screen ahead of it.
+
+The band is the box `vision.locate.panel_box` already crops to — 1290x560 of
+3440x1440, a seventh of the pixels — so the frame comes back full-size with the
+rest black and nothing in `vision/` can tell. Both real frames kept from that
+session read identically (0.95, four of four) whole and band-only, and against a
+real X server a band grab returned the same pixels as the full one.
+
+The burst runs on its own thread so the log watcher keeps reading. A reward
+screen writes several trigger lines; handled in line, the later ones queued
+behind a failed burst and would each have started another for a screen that had
+already left.
+
+**What the September failures were.** Not timing. The frames that "did not read"
+at 21:02 show a complete reward panel, and read at 0.95 under the Background-mask
+fix committed at 21:50 the same evening. No relic has been cracked with
+voidsight running since, so the live path has not yet been seen to work with
+both fixes in — the first real crack is the test.
+
+**Costs accepted.**
+- A line that lands after the panel has gone cannot be recovered. Never observed
+  here; documented by other Linux tools.
+- A frame kept in `unread/` is one extra full-window grab, taken at the end of a
+  failed burst, because a band-only picture cannot show a band in the wrong
+  place. It happens at a reward screen, not in a mission.
+- Every burst starts before the panel exists, so its first frame is mission HUD
+  and reads as nothing — which is what `RETRY_BELOW` mistakes for a wrong theme.
+  The fifteen-mask search therefore runs once per crack (it is rate-limited to
+  one per 20 s). That is CPU, not capture, but roadmap "Now" item 3 matters more
+  than it did.
+
+**Unmeasured, and logged so they can be.** `BURST_FPS`, `BURST_SECONDS` and
+`IMPROVE_SECONDS = 2.0` (how long to hope for a better reading once a poor one
+shows rewards — the first can be of a panel still fading in) are guesses. Every
+burst logs `reward screen read N.Ns after the trigger, on frame K … M ms per
+grab`; a handful of those lines sizes all three.
+
+**What would overturn it.**
+- A logged trigger whose burst captured only frames with no panel, on a crack
+  the player watched: the line arrived late. Then bring back a backward window —
+  but of the band, at a low rate, which costs a seventh of what the old one did.
+- The performance graph still spiking *during a mission*: capture was not the
+  only cost, and the next suspect is the log poll or the client's own rendering.
+- A spike at the reward screen that players mind: lower `BURST_FPS`, or stop
+  after the first reading instead of waiting to improve it.
+- A machine where X11 capture does not work at all. The portal backend would
+  have to follow the same rule — a PipeWire stream that runs all session is the
+  same mistake with a different transport.
+
 ## The mask follows Warframe's Background, not its Theme
 
 **Decided:** the colour table voidsight masks with corresponds to Warframe's
@@ -111,6 +179,9 @@ this machine. If a pure client does not log its own roll, the line is useless fo
 anyone not hosting, and the "free ground truth" idea collapses.
 
 ## The reward trigger fires before the panel is on screen
+
+*Superseded in part by "Capture happens on the trigger, and only of the reward
+band": the observation stands, the ring buffer and backward search do not.*
 
 **Decided:** frames are searched backwards through a ring buffer *and* forwards
 as they arrive, because the trigger can land on either side of the panel.

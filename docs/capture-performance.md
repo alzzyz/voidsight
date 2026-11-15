@@ -1,5 +1,24 @@
 # Stop capture from costing the game its frame rate
 
+> **Status, 0.3.0 (2026-11-15).** The core of this plan was built in one pass and
+> not quite as written — see DESIGN.md, "Capture happens on the trigger, and only
+> of the reward band". Where it differs:
+>
+> - **Package 2** (grab only the panel box): done. The cropped band comes back on
+>   a full-size black frame instead of carrying its origin on `Shot`, so `vision/`
+>   and saved frames needed no changes.
+> - **Package 3** (trickle, then burst): done as *zero* idle capture and a 2 Hz
+>   burst, not 1 Hz / 6 Hz. The ring buffer and backward search are gone. No
+>   config fields or Settings UI for the rates.
+> - **Package 4**: overtaken. `_watch_forward` no longer exists; trigger lines
+>   during a burst extend it rather than queueing more scans.
+> - **Package 1** items 1, 2 and 4 are still open; item 3 is moot (no buffer).
+> - **Packages 0, 5, 6** (`probe --benchmark`, hotkey / manual-only mode, portal)
+>   are not started. Package 5's draft DESIGN entry assumes a continuous loop to
+>   go around; it needs rewriting before use.
+>
+> Line numbers below refer to 0.2.0 and no longer match.
+
 Six independent work packages, ordered. **Run one per session, `/clear` between
 them.** Each names every file it needs — no exploration required.
 

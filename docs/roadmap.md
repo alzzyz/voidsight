@@ -29,29 +29,16 @@ theme search on mission HUD. It should be gated on having located a plausible
 reward band and failed to read it. A frame with no candidate band is evidence
 about the frame, not the theme.
 
-**Work out why the forward watch has never fired.** `"appeared after the trigger"`
-appears zero times in a real session log, despite the trigger demonstrably
-arriving before the panel animates in. Either `_watch_forward` is being skipped
-or it never clears `GOOD_ENOUGH`. Instrument a replay; do not guess.
-
-## Next — capture that costs what it should
-
-`LiveRunner._capture_loop` runs at 6 fps for the whole session whether or not a
-reward screen is near. At 3440x1440 that is 14.2 MiB per frame, ~85 MiB/s
-sustained, and `RingBuffer(seconds=4.0, max_frames=40)` holds ~567 MiB — of which
-~227 MiB is never read, because the cap is a hardcoded constant rather than
-`ceil(fps * seconds)`.
-
-The buffer exists to survive a *late* log line. Observed behaviour is the
-opposite: the line arrives early, every time. So capture should react to the
-trigger — idle at a trickle or nothing, burst on a reward line, watch forward for
-the length of the screen (~15s, measured, versus `FORWARD_SECONDS = 8.0` today),
-and keep only a small backward window for a moderately late line.
-
-**Measure the trigger-to-panel delta before building it.** That number sizes all
-three windows and decides whether idle capture can go to zero. Two fixes stand
-alone regardless: derive `max_frames` from `fps * seconds`, and give
-`_watch_forward` a scan budget the way the backward pass has `max_frames_scanned`.
+**Crack one relic with 0.3.0 running.** Capture is now trigger-driven and
+band-only (DESIGN.md, "Capture happens on the trigger, and only of the reward
+band"), and it has been exercised against saved frames and a real X server but
+not against the game. One mission answers three things at once: whether the
+performance graph is flat with voidsight open, whether the burst reads the
+panel, and — from the `reward screen read N.Ns after the trigger, on frame K`
+line in `voidsight.log` — what `BURST_FPS`, `BURST_SECONDS` and
+`IMPROVE_SECONDS` should really be. This also retires the old question of why
+the forward watch never logged: that code is gone, and its replacement logs
+every burst, read or not.
 
 ## Then — someone else's machine
 
